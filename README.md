@@ -8,21 +8,22 @@ go install -v github.com/aminsec/ipd@latest
 
 Sample usage:
 ```
-echo 131.123.11.1 | ipd
+echo 8.8.8.8 | ipd -json | jq
 ```
 
 Result: 
 ```
 {
-  "IP": "131.123.11.1",
-  "ASN": {
-    "number": 11050,
-    "name": "KENT-STATE",
-    "desc": "Kent State University"
-  },
-  "CIDR": {
-    "range": "131.123.0.0/16",
-    "desc": "Kent State University"
-  }
+  "ip": "8.8.8.8",
+  "ptr": "dns.google",
+  "announced": true,
+  "asns": [
+    {
+      "asn": 15169,
+      "holder": "GOOGLE"
+    }
+  ],
+  "prefix": "8.8.8.0/24",
+  "description": "LVLT-GOOGL-1-8-8-8"
 }
 ```
