@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -16,7 +18,7 @@ import (
 type prefixOverview struct {
 	Status string `json:"status"`
 	Data   struct {
-		Resource  string `json:"resource"` // announced prefix, e.g. 131.123.0.0/16
+		Resource  string `json:"resource"`
 		Announced bool   `json:"announced"`
 		ASNs      []struct {
 			ASN    int    `json:"asn"`
@@ -30,76 +32,131 @@ type prefixOverview struct {
 	} `json:"data"`
 }
 
+type ASN struct {
+	ASN    int    `json:"asn"`
+	Holder string `json:"holder"`
+}
+
+type Result struct {
+	IP          string `json:"ip"`
+	PTR         string `json:"ptr,omitempty"`
+	Announced   bool   `json:"announced"`
+	ASNs        []ASN  `json:"asns"`
+	Prefix      string `json:"prefix,omitempty"`
+	Description string `json:"description,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 var client = &http.Client{Timeout: 10 * time.Second}
 
-func lookup(ip string) error {
+func lookup(ip string) (Result, error) {
+	res := Result{IP: ip, ASNs: []ASN{}}
+
+	if net.ParseIP(ip) == nil {
+		return res, errors.New("invalid IP")
+	}
+
 	endpoint := "https://stat.ripe.net/data/prefix-overview/data.json?resource=" + url.QueryEscape(ip)
 
 	resp, err := client.Get(endpoint)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return res, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("API returned status %s", resp.Status)
+		return res, fmt.Errorf("API returned status %s", resp.Status)
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("reading response failed: %w", err)
+		return res, fmt.Errorf("reading response failed: %w", err)
 	}
 
 	var info prefixOverview
 	if err := json.Unmarshal(body, &info); err != nil {
-		return fmt.Errorf("could not unmarshal json: %w", err)
+		return res, fmt.Errorf("could not unmarshal json: %w", err)
 	}
 	if info.Status != "ok" {
-		return fmt.Errorf("API status: %s", info.Status)
+		return res, fmt.Errorf("API status: %s", info.Status)
 	}
 
-	fmt.Println("IP: " + ip)
-
 	if names, err := net.LookupAddr(ip); err == nil && len(names) > 0 {
-		fmt.Println("PTR: " + strings.TrimSuffix(names[0], "."))
+		res.PTR = strings.TrimSuffix(names[0], ".")
+	}
+
+	res.Announced = info.Data.Announced
+	for _, a := range info.Data.ASNs {
+		res.ASNs = append(res.ASNs, ASN{ASN: a.ASN, Holder: a.Holder})
+	}
+	res.Prefix = info.Data.Resource
+	res.Description = info.Data.Block.Name
+
+	return res, nil
+}
+
+func printText(r Result) {
+	fmt.Println("IP: " + r.IP)
+	if r.PTR != "" {
+		fmt.Println("PTR: " + r.PTR)
 	}
 
 	fmt.Println("ASN:")
-	if len(info.Data.ASNs) == 0 {
+	if len(r.ASNs) == 0 {
 		fmt.Println("   (not announced)")
 	}
-	for _, a := range info.Data.ASNs {
+	for _, a := range r.ASNs {
 		fmt.Printf("   Num:  AS%d\n", a.ASN)
 		fmt.Printf("   Name: %s\n", a.Holder)
 	}
 
 	fmt.Println("CIDR:")
-	fmt.Printf("   Range: %s\n", info.Data.Resource)
-	if info.Data.Block.Name != "" {
-		fmt.Printf("   Desc:  %s\n", info.Data.Block.Name)
+	fmt.Printf("   Range: %s\n", r.Prefix)
+	if r.Description != "" {
+		fmt.Printf("   Desc:  %s\n", r.Description)
 	}
-	return nil
 }
 
 func main() {
+	jsonOut := flag.Bool("json", false, "output JSON (one object per line)")
+	flag.Parse()
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+
 	scanner := bufio.NewScanner(os.Stdin)
 	first := true
+	failed := false
+
 	for scanner.Scan() {
 		ip := strings.TrimSpace(scanner.Text())
 		if ip == "" {
 			continue
 		}
-		if net.ParseIP(ip) == nil {
-			fmt.Fprintf(os.Stderr, "invalid IP: %q\n", ip)
+
+		res, err := lookup(ip)
+		if err != nil {
+			failed = true
+			res.Error = err.Error()
+		}
+
+		if *jsonOut {
+			enc.Encode(res)
+			continue
+		}
+
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", ip, err)
 			continue
 		}
 		if !first {
 			fmt.Println()
 		}
 		first = false
+		printText(res)
+	}
 
-		if err := lookup(ip); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", ip, err)
-		}
+	if failed {
+		os.Exit(1)
 	}
 }
