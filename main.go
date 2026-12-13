@@ -1,100 +1,105 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"net"
 	"net/http"
-	"strconv"
+	"net/url"
+	"os"
+	"strings"
+	"time"
 )
 
-type ApiResponse struct {
-	Status        string `json:"status"`
-	StatusMessage string `json:"status_message"`
-	Data          struct {
-		IP        string `json:"ip"`
-		PTRRecord string `json:"ptr_record"`
-		Prefixes  []struct {
-			Prefix string `json:"prefix"`
-			IP     string `json:"ip"`
-			CIDR   int    `json:"cidr"`
-			ASN    struct {
-				ASN         int    `json:"asn"`
-				Name        string `json:"name"`
-				Description string `json:"description"`
-				CountryCode string `json:"country_code"`
-			} `json:"asn"`
-			Name        interface{} `json:"name"`
-			Description string      `json:"description"`
-			CountryCode string      `json:"country_code"`
-		} `json:"prefixes"`
-		RIRAllocation struct {
-			RIRName          string      `json:"rir_name"`
-			CountryCode      interface{} `json:"country_code"`
-			IP               string      `json:"ip"`
-			CIDR             int         `json:"cidr"`
-			Prefix           string      `json:"prefix"`
-			DateAllocated    string      `json:"date_allocated"`
-			AllocationStatus string      `json:"allocation_status"`
-		} `json:"rir_allocation"`
-		IANAAssignment struct {
-			AssignmentStatus string      `json:"assignment_status"`
-			Description      string      `json:"description"`
-			WhoisServer      string      `json:"whois_server"`
-			DateAssigned     interface{} `json:"date_assigned"`
-		} `json:"iana_assignment"`
-		MaxMind struct {
-			CountryCode string      `json:"country_code"`
-			City        interface{} `json:"city"`
-		} `json:"maxmind"`
+type prefixOverview struct {
+	Status string `json:"status"`
+	Data   struct {
+		Resource  string `json:"resource"` // announced prefix, e.g. 131.123.0.0/16
+		Announced bool   `json:"announced"`
+		ASNs      []struct {
+			ASN    int    `json:"asn"`
+			Holder string `json:"holder"`
+		} `json:"asns"`
+		Block struct {
+			Resource string `json:"resource"`
+			Name     string `json:"name"`
+			Desc     string `json:"desc"`
+		} `json:"block"`
 	} `json:"data"`
-	Meta struct {
-		TimeZone      string `json:"time_zone"`
-		ApiVersion    int    `json:"api_version"`
-		ExecutionTime string `json:"execution_time"`
-	} `json:"@meta"`
+}
+
+var client = &http.Client{Timeout: 10 * time.Second}
+
+func lookup(ip string) error {
+	endpoint := "https://stat.ripe.net/data/prefix-overview/data.json?resource=" + url.QueryEscape(ip)
+
+	resp, err := client.Get(endpoint)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("API returned status %s", resp.Status)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("reading response failed: %w", err)
+	}
+
+	var info prefixOverview
+	if err := json.Unmarshal(body, &info); err != nil {
+		return fmt.Errorf("could not unmarshal json: %w", err)
+	}
+	if info.Status != "ok" {
+		return fmt.Errorf("API status: %s", info.Status)
+	}
+
+	fmt.Println("IP: " + ip)
+
+	if names, err := net.LookupAddr(ip); err == nil && len(names) > 0 {
+		fmt.Println("PTR: " + strings.TrimSuffix(names[0], "."))
+	}
+
+	fmt.Println("ASN:")
+	if len(info.Data.ASNs) == 0 {
+		fmt.Println("   (not announced)")
+	}
+	for _, a := range info.Data.ASNs {
+		fmt.Printf("   Num:  AS%d\n", a.ASN)
+		fmt.Printf("   Name: %s\n", a.Holder)
+	}
+
+	fmt.Println("CIDR:")
+	fmt.Printf("   Range: %s\n", info.Data.Resource)
+	if info.Data.Block.Name != "" {
+		fmt.Printf("   Desc:  %s\n", info.Data.Block.Name)
+	}
+	return nil
 }
 
 func main() {
+	scanner := bufio.NewScanner(os.Stdin)
+	first := true
+	for scanner.Scan() {
+		ip := strings.TrimSpace(scanner.Text())
+		if ip == "" {
+			continue
+		}
+		if net.ParseIP(ip) == nil {
+			fmt.Fprintf(os.Stderr, "invalid IP: %q\n", ip)
+			continue
+		}
+		if !first {
+			fmt.Println()
+		}
+		first = false
 
-	var ip string
-	fmt.Scan(&ip)
-	url := "https://api.bgpview.io/ip/"
-	url += ip
-
-	resp, _ := http.Get(url)
-	body, _ := ioutil.ReadAll(resp.Body)
-	data := string(body)
-
-	var informaiton ApiResponse
-
-	err := json.Unmarshal([]byte(data), &informaiton)
-	if err != nil {
-		fmt.Printf("could not unmarshal json: %s\n", err)
-		return
+		if err := lookup(ip); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", ip, err)
+		}
 	}
-
-	output := map[string]string{}
-	output["IP"] = informaiton.Data.IP
-
-	ASN_Info := map[string]string{}
-	for _, info := range informaiton.Data.Prefixes {
-		ASN_Info["Num"] = strconv.Itoa(info.ASN.ASN)
-		ASN_Info["Name"] = info.ASN.Name
-		ASN_Info["Desc"] = info.ASN.Description
-		output["CIDR"] = ip + "/" + strconv.Itoa(info.CIDR)
-		output["CDesc"] = info.Description
-
-	}
-
-	fmt.Println("IP" + ": " + output["IP"])
-	fmt.Println("ASN: ")
-	for key, vals := range ASN_Info {
-		fmt.Printf("   " + key + ": " + vals + "\n")
-	}
-
-	fmt.Println("CIDR: ")
-	fmt.Printf("   " + "Range: " + output["CIDR"] + "\n")
-	fmt.Printf("   " + "Desc: " + output["CDesc"] + "\n")
-
 }
